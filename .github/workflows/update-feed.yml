@@ -1,29 +1,46 @@
 name: 住所録を更新する
+run-name: ${{ inputs.relay == 'yes' && '張り込みリレー' || github.event.head_commit.message || '住所録を更新する' }}
 
 # しくみ（2026-12-17 作り直し）
-#  ・GitHubの時計（schedule）は、遅れたり飛ばされたりする（15分おきの設定でも、実際は1日2〜5回しか動かなかった）。
-#    そこで「時刻ぴったりに動く」ことを当てにせず、木曜の午後に動いた回がそのまま張り込み、
-#    新しい回が stand.fm のRSSに出た瞬間（配信の約15分後）に反映する。
-#  ・手で動かすときは、これまでどおり「Run workflow」。1回でOK（早すぎても、出るまで待ちます）。
+#  ・本命は「張り込みリレー」：待合室 relay-wait（待ち時間120分）を使い、2時間ごとに自分で自分を予約し直す。
+#    GitHubの時計（schedule）は遅れたり飛ばされたりするので、それに頼らない。木曜14:45〜23:30に当たった走が、
+#    新しい回が stand.fm のRSSに出た瞬間（配信の約15分後）まで張り込んで反映する。
+#  ・schedule は保険。リレーが途切れていたら立て直す。
+#  ・手で動かすときは「Run workflow」を1回（入力欄は空のまま）。早すぎても、出るまで待ちます。
 #  ・中身は auto_update.py（確実に保つ係）と generate_feed.py（住所録の組み立て）。
 
 on:
   schedule:
-    # 毎時 7・22・37・52分（世界中の予約が集中する 0・15・30・45分を避ける）
     - cron: "7,22,37,52 * * * *"
-    # 木曜 14:00〜19:59（日本時間）は、張り込み役が立つ機会を増やす
     - cron: "2,12,17,27,32,42,47,57 5-10 * * 4"
   workflow_dispatch:
+    inputs:
+      relay:
+        description: "（自動用。手で押すときは空のままでOK）"
+        required: false
+        default: ""
+        type: string
   push:
     branches: [main]
 
 permissions:
   contents: write   # feed.xml を保存する
-  actions: read     # すでに張り込み中の実行がいるかを調べる
+  actions: write    # 張り込み中の実行を調べる・次のリレーを予約する
   pages: write      # 公開が止まっていたら、やり直しを頼む
 
 jobs:
+  wait:
+    # リレーのときだけ、待合室で2時間待つ（待っている間はGitHubの計算機を使わない）
+    if: ${{ inputs.relay == 'yes' }}
+    runs-on: ubuntu-latest
+    environment: relay-wait
+    timeout-minutes: 5
+    steps:
+      - run: echo "待ち時間が終わりました"
+
   build:
+    needs: wait
+    if: ${{ !cancelled() && needs.wait.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -32,4 +49,5 @@ jobs:
       - name: 住所録を最新にする（木曜は新しい回が出るまで張り込む）
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELAY: ${{ inputs.relay }}
         run: python3 -u auto_update.py --auto
