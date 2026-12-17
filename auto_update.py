@@ -31,6 +31,7 @@ WATCH_BEFORE   = 315    # 配信の何分前から張り込むか（315分＝14:
 WATCH_AFTER    = 210    # 配信の何分後まで待つか（210分＝23:30まで）
 JOB_BUDGET     = 340    # 1回の実行で粘れる上限（分）。GitHubの上限は6時間
 MAX_REMOVE     = 2      # 1回の更新で消してよい回の数。これを超えたら異常とみなして止める
+RELAY_MIN_WAIT = 90     # リレーの待ち時間（GitHubの待合室 relay-wait に120分を設定）が効いているかの下限（分）
 HEARTBEAT_DAYS = 20     # 変化がなくても、この日数が空いたら日付だけ更新する（60日動きがないとGitHubが自動更新を止めるため）
 # ====================================================================
 
@@ -41,6 +42,7 @@ JST = timezone(timedelta(hours=9))
 FIELDS = ("title", "desc", "pub", "dur", "audio", "type", "image")
 STAMP_RE = re.compile(r"<lastBuildDate>(.*?)</lastBuildDate>")
 AGENT = "seita-radio-feed/1.0"
+RELAY_TITLE = "張り込みリレー"     # update-feed.yml の run-name と同じ文字にする
 
 
 class Problem(Exception):
@@ -345,17 +347,57 @@ def iso_ts(s: str) -> float:
     return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
 
 
+def wf_file() -> str:
+    return os.environ.get("GITHUB_WORKFLOW_REF", "").split("@")[0].rsplit("/", 1)[-1]
+
+
+def keep_relay_alive() -> str:
+    """張り込みリレー（2時間ごとに自分を予約し直す仕組み）を絶やさない。GitHubの時計に頼らないための本命。
+
+    ・リレーの1走（RELAY=yes）：次の走を予約する。ただし、より新しいリレーがすでにあれば（2本立ちを防ぐため）予約しない。
+      また待ち時間が効いていない（待合室の設定が消えた等）ときは、空回りを防ぐため予約しない。
+    ・それ以外の実行（定時・手押し・保存時）：生きているリレーが1本も無ければ、リレーを立て直す。
+    """
+    wf = wf_file()
+    me = int(os.environ.get("GITHUB_RUN_ID", "0") or 0)
+    if not wf or not me:
+        return ""
+    d = api("GET", f"/actions/workflows/{wf}/runs?per_page=60")
+    if d is None:
+        return "★リレーの確認に失敗（GitHubに問い合わせられず）"
+    runs = d.get("workflow_runs", [])
+    alive = [r for r in runs if r.get("display_title") == RELAY_TITLE
+             and r.get("status") != "completed" and int(r.get("id", 0)) != me]
+    if os.environ.get("RELAY") == "yes":
+        if any(int(r["id"]) > me for r in alive):
+            return "リレーが2本あったので、古い方（この走）で止めました"
+        mine = api("GET", f"/actions/runs/{me}")
+        try:
+            waited = (now_ts() - iso_ts(mine["created_at"])) / 60
+        except Exception:                           # noqa: BLE001
+            waited = None
+        if waited is not None and waited < RELAY_MIN_WAIT:
+            return f"★リレーの待ち時間が効いていません（{waited:.0f}分）。空回りを防ぐため次の予約をやめました（待合室 relay-wait の設定を確認）"
+    elif alive:
+        return "リレーは動いています"
+    ok = api("POST", f"/actions/workflows/{wf}/dispatches",
+             {"ref": os.environ.get("GITHUB_REF_NAME") or "main", "inputs": {"relay": "yes"}})
+    if ok is None:
+        return "★リレーの予約に失敗"
+    return "次のリレーを予約しました（約2時間後）" if os.environ.get("RELAY") == "yes" else "リレーが止まっていたので立て直しました"
+
+
 def someone_else_watching() -> bool:
     """自分より先に動き出した実行が、まだ動いているか（＝張り込み役はすでにいるか）。"""
-    wf = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@")[0].rsplit("/", 1)[-1]
+    wf = wf_file()
     me = os.environ.get("GITHUB_RUN_ID", "")
     if not wf or not me.isdigit():
         return False
-    d = api("GET", f"/actions/workflows/{wf}/runs?per_page=40")
+    d = api("GET", f"/actions/workflows/{wf}/runs?per_page=60")
     for r in (d or {}).get("workflow_runs", []):
         try:
             started = iso_ts(r.get("run_started_at") or r.get("created_at"))
-            if (r.get("status") != "completed" and int(r["id"]) < int(me)
+            if (r.get("status") == "in_progress" and int(r["id"]) < int(me)
                     and now_ts() - started < (JOB_BUDGET + 15) * 60):
                 log(f"先に動いている実行（#{r.get('run_number')}）が張り込み中なので、待つのはそちらに任せます")
                 return True
@@ -456,6 +498,10 @@ def auto() -> int:
     git("config", "user.name", "feed-bot")
     git("config", "user.email", "actions@github.com")
     notes: list[str] = []
+    relay = keep_relay_alive()
+    if relay:
+        log(relay)
+        notes.append(relay)
     first_error: Problem | None = None
     try:
         rep = publish()
