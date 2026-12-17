@@ -1,34 +1,35 @@
 name: 住所録を更新する
 
+# しくみ（2026-12-17 作り直し）
+#  ・GitHubの時計（schedule）は、遅れたり飛ばされたりする（15分おきの設定でも、実際は1日2〜5回しか動かなかった）。
+#    そこで「時刻ぴったりに動く」ことを当てにせず、木曜の午後に動いた回がそのまま張り込み、
+#    新しい回が stand.fm のRSSに出た瞬間（配信の約15分後）に反映する。
+#  ・手で動かすときは、これまでどおり「Run workflow」。1回でOK（早すぎても、出るまで待ちます）。
+#  ・中身は auto_update.py（確実に保つ係）と generate_feed.py（住所録の組み立て）。
+
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # 毎時 7・22・37・52分（世界中の予約が集中する 0・15・30・45分を避ける）
+    - cron: "7,22,37,52 * * * *"
+    # 木曜 14:00〜19:59（日本時間）は、張り込み役が立つ機会を増やす
+    - cron: "2,12,17,27,32,42,47,57 5-10 * * 4"
   workflow_dispatch:
   push:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: write   # feed.xml を保存する
+  actions: read     # すでに張り込み中の実行がいるかを調べる
+  pages: write      # 公開が止まっていたら、やり直しを頼む
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
 
-      - name: feed.xml を作り直す
-        run: python3 generate_feed.py
-
-      - name: 変化があれば保存する
-        run: |
-          if [ -n "$(git status --porcelain feed.xml)" ]; then
-            git config user.name  "feed-bot"
-            git config user.email "actions@github.com"
-            git add feed.xml
-            git commit -m "feed.xml を更新"
-            git push
-            echo "更新しました"
-          else
-            echo "変化なし"
-          fi
-
+      - name: 住所録を最新にする（木曜は新しい回が出るまで張り込む）
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 -u auto_update.py --auto
